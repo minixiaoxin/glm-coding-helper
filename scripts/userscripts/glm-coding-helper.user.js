@@ -504,6 +504,9 @@
         PACKAGES_PRIORITY : '2,3,1',
         CHECK_INTERVAL    : 80,
         SMART_REFRESH     : true,
+        SMART_REFRESH_AUTO_RELOAD: false,
+        SMART_REFRESH_MIN_RELOAD_MS: 180000,
+        SMART_REFRESH_JITTER_PERCENT: 18,
         AUTO_CLOSE_INVALID: false,
         AUTO_CLICK_SUB    : true,
         AUTO_CAPTCHA_CLICK : true,
@@ -579,20 +582,52 @@
         setTimeout(() => setBar('📭 今日缓存显示全售罄，仍会重新扫描确认。', '#434343'), 800);
     }
     // ── 状态机变量 ────────────────────────────────────────────────────────────
-    let state = 'SCANNING';   // SCANNING | TASK_UNIT | SLEEPING | DONE
+    let state = 'SCANNING';   // SCANNING | TASK_UNIT | WAIT_RESTOCK | COOLDOWN | DONE
     // SCANNING / TASK_UNIT
     let qIdx = 0, sweepRestocks = [], lastTabSwitch = 0, sweepBusyCount = 0, emptySweepCount = 0;
     const soldOutHits = Object.create(null);
     let taskTarget = null, taskPhase = 'IDLE', taskClickTime = 0, taskRLCount = 0;
     let lastCloseReason = '';
-    let sleepUntil = 0;
+    let waitUntil = 0, waitReason = '', waitRestock = null, cooldownUntil = 0, cooldownReason = '', lastSchedulerBarAt = 0;
+    let lastAutoRefreshAt = (() => { try { return parseInt(localStorage.getItem('glm_last_auto_refresh_at') || '0', 10) || 0; } catch { return 0; } })();
+    let pendingAutoRefreshTimer = null;
     const MAX_RL = 3, MODAL_WAIT = 15000, EMPTY_SWEEP_CONFIRM = 3, EMPTY_SWEEP_RETRY_MS = 180000, SOLD_OUT_CONFIRM = 2;
     // ── 工具函数 ──────────────────────────────────────────────────────────────
     function parseRestock(text) {
-        const m = (text || '').match(/0?(\d{1,2})月0?(\d{1,2})日\s*(\d{1,2}):0?(\d{1,2})/);
-        if (!m) return null;
-        const t = new Date(new Date().getFullYear(), +m[1] - 1, +m[2], +m[3], +m[4]);
-        return { dateStr: `${+m[1]}月${+m[2]}日`, msUntil: t - Date.now() };
+        const sourceText = text || '';
+        const now = new Date();
+        const make = (target, kind, confidence) => ({
+            sourceText,
+            targetTime: target.getTime(),
+            dateStr: `${target.getMonth() + 1}月${target.getDate()}日`,
+            msUntil: target.getTime() - Date.now(),
+            kind,
+            confidence,
+        });
+        let m = sourceText.match(/0?(\d{1,2})月0?(\d{1,2})日\s*(\d{1,2}):0?(\d{1,2})/);
+        if (m) return make(new Date(now.getFullYear(), +m[1] - 1, +m[2], +m[3], +m[4]), 'month-day', 0.95);
+        m = sourceText.match(/(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\s*(\d{1,2}):0?(\d{1,2})/);
+        if (m) return make(new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]), 'date-time', 0.95);
+        m = sourceText.match(/(今日|今天|明日|明天)\s*(\d{1,2}):0?(\d{1,2})/);
+        if (m) {
+            const target = new Date(now);
+            if (m[1] === '明日' || m[1] === '明天') target.setDate(target.getDate() + 1);
+            target.setHours(+m[2], +m[3], 0, 0);
+            return make(target, m[1], 0.9);
+        }
+        m = sourceText.match(/(?:预计|约|大约)?\s*(\d{1,2}):0?(\d{1,2})\s*(?:补货|开售|开始|恢复)/);
+        if (m) {
+            const target = new Date(now);
+            target.setHours(+m[1], +m[2], 0, 0);
+            if (target.getTime() < now.getTime() - 60000) target.setDate(target.getDate() + 1);
+            return make(target, 'time-only', /补货|开售|恢复/.test(sourceText) ? 0.85 : 0.7);
+        }
+        m = sourceText.match(/(?:距|距离).*?(\d{1,2}):(\d{2}):(\d{2})/);
+        if (m) {
+            const delta = ((+m[1] * 60 + +m[2]) * 60 + +m[3]) * 1000;
+            return make(new Date(Date.now() + delta), 'countdown', 0.8);
+        }
+        return null;
     }
     function todayStr() { const d = new Date(); return `${d.getMonth() + 1}月${d.getDate()}日`; }
     function fmt(ms) {
@@ -610,6 +645,37 @@
         if (ms >   10000) return   3000;
         return 0;
     }
+    function clampInt(value, min, max, fallback) {
+        const n = parseInt(value, 10);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.max(min, Math.min(max, n));
+    }
+    function randInt(min, max) {
+        min = Math.floor(Number(min) || 0);
+        max = Math.floor(Number(max) || 0);
+        if (max < min) { const t = min; min = max; max = t; }
+        return Math.floor(Math.random() * (max - min + 1)) + min;
+    }
+    function jitterMs(ms) {
+        const pct = clampInt(CFG.SMART_REFRESH_JITTER_PERCENT, 0, 50, 18) / 100;
+        if (!ms || pct <= 0) return ms;
+        const min = Math.round(ms * (1 - pct));
+        const max = Math.round(ms * (1 + pct));
+        return randInt(min, max);
+    }
+    function scheduleWait(ms, reason, restock = null) {
+        waitUntil = Date.now() + Math.max(500, jitterMs(ms));
+        waitReason = reason;
+        waitRestock = restock;
+        state = 'WAIT_RESTOCK';
+        lastSchedulerBarAt = 0;
+    }
+    function scheduleCooldown(ms, reason) {
+        cooldownUntil = Date.now() + Math.max(1000, jitterMs(ms));
+        cooldownReason = reason;
+        state = 'COOLDOWN';
+        lastSchedulerBarAt = 0;
+    }
     function isRealBizId(id) { return id && !id.startsWith('debug-'); }
     // ── v8.19: 黄金时间判断（9:30-11:00）────────────────────────────────────
     function isGoldenTime() {
@@ -621,11 +687,51 @@
         const end = 11 * 60 + 0;    // 11:00
         return time >= start && time <= end;
     }
+    function hasCaptchaDialog() {
+        return !!document.querySelector('iframe[src*="captcha"], iframe[src*="gtimg"], iframe[src*="turing"], .tcaptcha-transform, .tencent-captcha-dy, #tcaptcha_iframe');
+    }
+    function canAutoRefresh(reason) {
+        if (!CFG.SMART_REFRESH_AUTO_RELOAD) return { ok: false, reason: 'auto reload disabled' };
+        if (state === 'TASK_UNIT' || taskTarget) return { ok: false, reason: 'task in progress' };
+        if (PS.inProgress) return { ok: false, reason: 'preview in progress' };
+        if (isPayDialog() || isSuccessDialog()) return { ok: false, reason: 'payment dialog visible' };
+        if (findRLModal()) return { ok: false, reason: 'rate-limit dialog visible' };
+        if (hasCaptchaDialog()) return { ok: false, reason: 'captcha visible' };
+        if (window.__glmRushConfirmed) return { ok: false, reason: 'rush lock active' };
+        if (isGoldenTime()) return { ok: false, reason: 'golden time' };
+        const minReloadMs = clampInt(CFG.SMART_REFRESH_MIN_RELOAD_MS, 30000, 1800000, 180000);
+        if (Date.now() - lastAutoRefreshAt < minReloadMs) return { ok: false, reason: 'reload cooldown' };
+        return { ok: true, reason };
+    }
+    function maybeAutoRefresh(reason) {
+        if (pendingAutoRefreshTimer) {
+            console.log('[GLM smart refresh] skip reload: pending reload');
+            return false;
+        }
+        const gate = canAutoRefresh(reason);
+        if (!gate.ok) {
+            console.log('[GLM smart refresh] skip reload:', gate.reason);
+            return false;
+        }
+        setBar(`🔄 智能刷新：${reason}`, '#1677ff');
+        pendingAutoRefreshTimer = setTimeout(() => {
+            pendingAutoRefreshTimer = null;
+            const secondGate = canAutoRefresh(reason);
+            if (!secondGate.ok) {
+                console.log('[GLM smart refresh] cancel reload:', secondGate.reason);
+                return;
+            }
+            lastAutoRefreshAt = Date.now();
+            try { localStorage.setItem('glm_last_auto_refresh_at', String(lastAutoRefreshAt)); } catch {}
+            location.replace(GLM_CODING_URL());
+        }, randInt(200, 900));
+        return true;
+    }
     // ── DOM 访问 ──────────────────────────────────────────────────────────────
     const tabEl     = n => document.querySelectorAll('#switchTabBox .switch-tab-item')[n];
     const btnEl     = n => document.querySelector(`.glm-coding-package-list > div:nth-child(${n}) > div > .package-card-btn-box > button`);
-    const canBuy    = b => b && !b.disabled && !b.classList.contains('is-disabled') && !b.classList.contains('disabled') && !/售罄|补货|暂时/.test(b.innerText || '');
-    const isSoldOut = b => /售罄|补货|暂时/.test(b?.innerText || '');
+    const canBuy    = b => b && !b.disabled && !b.classList.contains('is-disabled') && !b.classList.contains('disabled') && !/售罄|补货|暂时|抢购人数过多|刷新再试|请稍后/.test(b.innerText || '');
+    const isSoldOut = b => /售罄|补货|暂时|抢购人数过多|刷新再试|请稍后/.test(b?.innerText || '');
     const isBusy    = b => /抢购人数过多|请刷新/.test(b?.innerText || '');
     // ── 弹窗检测 ──────────────────────────────────────────────────────────────
     function findRLModal() {
@@ -854,7 +960,13 @@
             <div style="margin-bottom:20px;padding-top:10px;border-top:1px dashed #eee;display:flex;flex-direction:column;gap:12px">
                 <label style="display:flex;align-items:center;cursor:pointer">
                     <input type="checkbox" id="glm-sm" ${CFG.SMART_REFRESH ? 'checked' : ''} style="margin-right:8px">
-                    <span style="font-size:14px;color:#555">启用智能刷新（梯度嗅探补货时间）</span>
+                    <span style="font-size:14px;color:#555">启用智能补货调度（梯度嗅探补货时间）</span>
+                    <span title="开启后会解析页面补货时间，并根据距离补货时间自动调整扫描节奏。默认不刷新页面，避免触发更严重风控。" style="margin-left:6px;cursor:help;color:#999;font-size:14px;border:1px solid #ccc;border-radius:50%;width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;line-height:1">?</span>
+                </label>
+                <label style="display:flex;align-items:center;cursor:pointer;padding-left:26px">
+                    <input type="checkbox" id="glm-sar" ${CFG.SMART_REFRESH_AUTO_RELOAD ? 'checked' : ''} style="margin-right:8px">
+                    <span style="font-size:13px;color:#666">允许安全自动刷新页面（默认关闭）</span>
+                    <span title="只有在没有支付/验证码/请求/Rush锁、且不在黄金时间时才会低频刷新。建议先保持关闭，只使用智能扫描调度。" style="margin-left:6px;cursor:help;color:#999;font-size:14px;border:1px solid #ccc;border-radius:50%;width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;line-height:1">?</span>
                 </label>
                 <label style="display:flex;align-items:center;cursor:pointer">
                     <input type="checkbox" id="glm-aci" ${CFG.AUTO_CLOSE_INVALID ? 'checked' : ''} style="margin-right:8px">
@@ -897,6 +1009,9 @@
                 TABS_PRIORITY     : t,
                 PACKAGES_PRIORITY : p,
                 SMART_REFRESH     : panel.querySelector('#glm-sm').checked,
+                SMART_REFRESH_AUTO_RELOAD: panel.querySelector('#glm-sar').checked,
+                SMART_REFRESH_MIN_RELOAD_MS: CFG.SMART_REFRESH_MIN_RELOAD_MS,
+                SMART_REFRESH_JITTER_PERCENT: CFG.SMART_REFRESH_JITTER_PERCENT,
                 CHECK_INTERVAL    : CFG.CHECK_INTERVAL,
                 AUTO_CLOSE_INVALID: panel.querySelector('#glm-aci').checked,
                 AUTO_CLICK_SUB    : panel.querySelector('#glm-acs').checked,
@@ -914,23 +1029,34 @@
     function tick() {
         if (state === 'DONE') return;
         if (ensureDiscountEntry()) return;
-        if (state === 'SLEEPING') {
-            const rem = sleepUntil - Date.now();
-            if (rem <= 0) {
-                // v8.0: 黄金时间禁止刷新
-                if (isGoldenTime()) {
-                    setBar('🔥 黄金时间！取消刷新，继续高频监控！', '#ff4d4f');
-                    state = 'SCANNING'; qIdx = 0; sweepRestocks = [];
-                } else {
-                    location.replace(GLM_CODING_URL());
-                }
-            } else {
-                setBar(`💤 休眠中，<b>${fmt(rem)}</b> 后刷新`, '#434343');
-            }
-            return;
-        }
+        if (state === 'WAIT_RESTOCK') { doWaitRestock(); return; }
+        if (state === 'COOLDOWN') { doCooldown(); return; }
         if (state === 'TASK_UNIT') { doTaskUnit(); return; }
         doScan();
+    }
+    function updateSchedulerBar(message, bg = '#434343') {
+        if (Date.now() - lastSchedulerBarAt < 1000) return;
+        lastSchedulerBarAt = Date.now();
+        setBar(message, bg);
+    }
+    function doWaitRestock() {
+        const remaining = waitUntil - Date.now();
+        const restockText = waitRestock ? `${waitRestock.dateStr} ${fmt(waitRestock.msUntil)}` : waitReason;
+        if (remaining > 0) {
+            updateSchedulerBar(`🕙 ${waitReason}，下次扫描 <b>${fmt(remaining)}</b> 后；最近补货 ${restockText}`, '#434343');
+            return;
+        }
+        if (maybeAutoRefresh(waitReason)) return;
+        state = 'SCANNING'; qIdx = 0; sweepRestocks = []; sweepBusyCount = 0;
+    }
+    function doCooldown() {
+        const remaining = cooldownUntil - Date.now();
+        if (remaining > 0) {
+            updateSchedulerBar(`🧊 ${cooldownReason}，冷却 <b>${fmt(remaining)}</b> 后继续扫描`, '#434343');
+            return;
+        }
+        if (maybeAutoRefresh(cooldownReason)) return;
+        state = 'SCANNING'; qIdx = 0; sweepRestocks = []; sweepBusyCount = 0;
     }
     // ═══════════════════════════════════════════════════════════════════════════
     //  SCANNING / TASK_UNIT 逻辑
@@ -959,14 +1085,19 @@
             qIdx++; return;
         }
         const ri = parseRestock(b?.innerText);
-        if (ri?.dateStr === todayStr() && ri.msUntil > 0) sweepRestocks.push(ri);
+        if (ri?.msUntil > 0) sweepRestocks.push(ri);
         setBar(`🔍 扫描 ${TABS_MAP[tab]} · ${PKGS_MAP[pkg]} (${qIdx + 1}/${scanQueue.length})`);
         qIdx++;
     }
     function onSweepDone() {
         if (sweepBusyCount >= scanQueue.length) {
-            setBar('⚡ 所有套餐系统繁忙(batch-preview 555)，刷新页面重试...', '#d46b08');
-            setTimeout(() => location.replace(GLM_CODING_URL()), 1500);
+            if (CFG.SMART_REFRESH) {
+                qIdx = 0; sweepRestocks = []; sweepBusyCount = 0; emptySweepCount = 0;
+                scheduleCooldown(isGoldenTime() ? 15000 : 45000, '所有套餐提示请刷新，自动进入风控冷却');
+            } else {
+                state = 'DONE';
+                setBar('⚡ 所有套餐系统繁忙(batch-preview 555)，请手动刷新页面重试。', '#d46b08');
+            }
             return;
         }
         if (!sweepRestocks.length && isGoldenTime()) {
@@ -980,9 +1111,11 @@
                 setBar(`📭 暂未发现可买/补货时间，继续确认 ${emptySweepCount}/${EMPTY_SWEEP_CONFIRM}...`, '#434343');
                 return;
             }
-            state = 'SLEEPING';
-            sleepUntil = Date.now() + EMPTY_SWEEP_RETRY_MS;
-            setBar(`📭 连续 ${EMPTY_SWEEP_CONFIRM} 轮未发现库存，${fmt(EMPTY_SWEEP_RETRY_MS)} 后重新扫描。脚本未停止。`, '#434343');
+            if (CFG.SMART_REFRESH) {
+                scheduleCooldown(isGoldenTime() ? 5000 : 30000, '连续多轮未发现库存或补货时间');
+            } else {
+                setBar(`📭 连续 ${EMPTY_SWEEP_CONFIRM} 轮未发现库存，继续扫描。脚本未停止。`, '#434343');
+            }
             return;
         }
         emptySweepCount = 0;
@@ -999,9 +1132,8 @@
             qIdx = 0; sweepRestocks = []; sweepBusyCount = 0; return;
         }
         if (CFG.SMART_REFRESH) {
-            state = 'SLEEPING'; sleepUntil = Date.now() + sleep;
-            setBar(`💤 补货还需 <b>${fmt(nearest.msUntil)}</b>，<b>${fmt(sleep)}</b> 后刷新`, '#434343');
-        } else { qIdx = 0; sweepRestocks = []; }
+            scheduleWait(sleep, `补货还需 ${fmt(nearest.msUntil)}`, nearest);
+        } else { qIdx = 0; sweepRestocks = []; sweepBusyCount = 0; }
     }
     function doTaskUnit() {
         const { tab, pkg } = taskTarget;
@@ -1084,8 +1216,14 @@
                         setBar('🔥 黄金时间！连续限流但禁止刷新，继续重试！', '#ff4d4f');
                         taskRLCount = 0; taskPhase = 'IDLE';
                     } else {
-                        setBar(`🔁 连续 ${MAX_RL} 次限流，即将刷新...`, '#cf1322');
-                        setTimeout(() => location.replace(GLM_CODING_URL()), 50);
+                        taskTarget = null; taskPhase = 'IDLE'; taskRLCount = 0;
+                        if (CFG.SMART_REFRESH) {
+                            setBar(`🔁 连续 ${MAX_RL} 次限流，进入风控冷却...`, '#cf1322');
+                            scheduleCooldown(45000, '连续限流达到上限');
+                        } else {
+                            state = 'DONE';
+                            setBar(`🛑 连续 ${MAX_RL} 次限流，请手动刷新页面后重试。`, '#cf1322');
+                        }
                     }
                     return;
                 }
