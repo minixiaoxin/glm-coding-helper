@@ -448,7 +448,7 @@
         payAmount  : null,
         rawCode    : null,      // v8.9: 记录原始错误码(555/500等)
     };
-    let everSucceeded = false;  // v8.9: 一旦拿到过有效 bizId，永不关闭弹窗
+    let everSucceeded = false;  // v8.9: bizId 需结合 DOM 有效金额才保护支付弹窗
     // ── fetch 拦截（/api/biz/pay/preview 和 check）──────────────────────────
     const _oF = window.fetch;
     // v8.0: 从 Cookie 提取 token 和从页面提取组织/项目信息
@@ -968,8 +968,7 @@
     //   通道B：计算明细区"实付金额"对应的 .price-item（含￥，如"￥149"）
     //
     //   两通道任一 > 0 即视为有效。
-    function readDialogPrices() {
-        const dlg = getPayDialog();
+    function readPricesFromDialog(dlg) {
         if (!dlg) return null;
         // 通道A
         let scanPrice = 0;
@@ -992,49 +991,59 @@
         });
         return { scanPrice, actualPrice, any: scanPrice > 0 || actualPrice > 0 };
     }
-    // ── v8.9: 弹窗关闭决策（三态返回）────────────────────────────────────────
-    // 返回: 'close' → 关弹窗试下一个 | 'keep' → 不关 | 'warn' → 异常，告知用户
+    function readDialogPrices() {
+        return readPricesFromDialog(getPayDialog());
+    }
+    // ── v8.9: 弹窗关闭决策──────────────────────────────────────────────────
+    // 返回: 'close' → 关弹窗试下一个 | 'keep' → 不关
     // 无金额无效页兜底：GLM 有时先显示无金额/没抢到，过 ~1 秒才弹出真金额订单（#16/#40），
     // 所以无金额不能立刻关，要持续无金额超过 1.7s 才判无效页关闭。
     let noPriceSince = 0;
+    let lastPayCloseReason = '';
     const NO_PRICE_GRACE_MS = 1700;
+    function resetPayDialogDecision() {
+        noPriceSince = 0;
+        lastPayCloseReason = '';
+    }
     function checkPayDialog() {
         const dlg = getPayDialog();
-        if (!dlg) { noPriceSince = 0; return 'keep'; }
-        if (window.__glmRushConfirmed) {
-            window.__glmRushDialogSeen = 1;
-            return 'keep';
-        }
-        // 只有当前拿到有效 bizId，才锁住支付弹窗，避免历史成功状态误判
-        if (everSucceeded && PS.bizId) return 'keep';
+        if (!dlg) { resetPayDialogDecision(); return 'keep'; }
         // 接口还没返回
         if (PS.inProgress) return 'keep';
         // ── 情况 A：接口 555 系统繁忙 → 关弹窗试下一个
-        if (PS.result === 'busy') return 'close';
-        // ── 情况 B：接口返回 200+soldOut → 关弹窗试下一个（但前端可能因 JSON.parse 劫持而正常显示了价格）
-        if (PS.result === 'sold_out') {
-            if (Date.now() - taskClickTime >= 1500) {
-                const prices = readDialogPrices();
-                if (prices?.any) {
-                    console.log('[GLM v8.9] soldOut但DOM有价格，保留弹窗（前端劫持覆盖了soldOut）');
-                    return 'keep';
-                }
-            }
+        if (PS.result === 'busy') {
+            lastPayCloseReason = `✈️ 系统繁忙(${PS.rawCode || 555})，关闭弹窗`;
             return 'close';
         }
-        // ── 情况 D：接口没说售罄/繁忙，但弹窗里出现小飞机 → 异常不一致
-        if (hasAirplaneInDialog()) return 'warn';
+        // ── 情况 B：接口返回 200+soldOut → 关弹窗试下一个（但前端可能因 JSON.parse 劫持而正常显示了价格）
+        if (PS.result === 'sold_out') {
+            if (Date.now() - taskClickTime < 1500) return 'keep';
+            const prices = readDialogPrices();
+            if (prices?.any) {
+                console.log('[GLM v8.9] soldOut但DOM有价格，保留弹窗（前端劫持覆盖了soldOut）');
+                resetPayDialogDecision();
+                return 'keep';
+            }
+            lastPayCloseReason = `📉 ${TABS_MAP[taskTarget.tab]}·${PKGS_MAP[taskTarget.pkg]} 售罄`;
+            return 'close';
+        }
         // ── 情况 C：接口成功/其它 → 看弹窗实际有没有金额
         const prices = readDialogPrices();
         if (prices?.any) {
             // 有有效金额（真支付页），清掉无金额计时，保留弹窗等用户支付。
-            noPriceSince = 0;
+            resetPayDialogDecision();
+            if (window.__glmRushConfirmed) window.__glmRushDialogSeen = 1;
             return 'keep';
         }
+        // ── 情况 D：接口成功/其它，但 DOM 无有效金额或显示小飞机/空态 → 按无效页宽限判定。
+        const hasAirplane = hasAirplaneInDialog();
         // 无金额（疑似无效支付页）。GLM 有时会延迟 ~1s 才渲染出真金额订单，
         // 不能立刻关——持续无金额超过宽限期才判无效页关闭。
         if (!noPriceSince) noPriceSince = Date.now();
         if (Date.now() - noPriceSince >= NO_PRICE_GRACE_MS) {
+            lastPayCloseReason = hasAirplane
+                ? `✈️ ${TABS_MAP[taskTarget.tab]}·${PKGS_MAP[taskTarget.pkg]} 空态无金额，关闭无效支付页`
+                : `⚠️ ${TABS_MAP[taskTarget.tab]}·${PKGS_MAP[taskTarget.pkg]} 无有效金额，关闭无效支付页`;
             console.log('[GLM v8.9] 无金额持续 ' + (Date.now() - noPriceSince) + 'ms，判定为无效支付页');
             return 'close';
         }
@@ -1391,6 +1400,7 @@
             }
             PS.result = null; PS.inProgress = true;
             try { taskClickCaptchaSeq = GM_getValue('glm_captcha_seen_seq', 0) | 0; } catch (e) { taskClickCaptchaSeq = 0; }
+            resetPayDialogDecision();
             b.click(); taskClickTime = Date.now(); taskPhase = 'WAITING';
             setBar(`🔄 已点击，接口重试中... ${TABS_MAP[tab]} · ${PKGS_MAP[pkg]}（限流 ${taskRLCount}/${MAX_RL}）`, '#d46b08');
             return;
@@ -1399,14 +1409,34 @@
             const rlw = findRLModal();
             if (rlw) {
                 if (isAirplanePayDialog(rlw)) {
-                    if (PS.result !== 'busy' && PS.result !== 'sold_out') {
-                        setBar('⚠️ API返回200但弹窗显示小飞机（"购买人数较多"），可能是前后端不一致。不自动关闭，请手动确认后关闭弹窗，脚本会继续。', '#ff4d4f');
+                    const prices = readPricesFromDialog(rlw.querySelector('.pay-dialog'));
+                    if (prices?.any) {
+                        resetPayDialogDecision();
+                        state = 'DONE';
+                        if (everSucceeded && PS.bizId) showPayAlarm();
+                        setBar('💳 <b>支付弹窗已出现！请立即扫码支付！</b> 脚本已停止。', '#16a34a');
                         return;
+                    }
+                    if (PS.result === 'sold_out' && Date.now() - taskClickTime < 1500) {
+                        setBar(`🔄 ${TABS_MAP[tab]}·${PKGS_MAP[pkg]} 空态弹窗等待金额确认...`, '#1677ff');
+                        return;
+                    }
+                    if (PS.result !== 'busy' && PS.result !== 'sold_out') {
+                        if (!noPriceSince) noPriceSince = Date.now();
+                        if (Date.now() - noPriceSince < NO_PRICE_GRACE_MS) {
+                            setBar(`🔄 ${TABS_MAP[tab]}·${PKGS_MAP[pkg]} 空态弹窗等待确认...`, '#1677ff');
+                            return;
+                        }
                     }
                     if (!CFG.AUTO_CLOSE_INVALID) {
                         state = 'DONE';
                         setBar('Auto-close is disabled. Please check this payment/rate-limit popup manually.', '#d46b08');
                         return;
+                    }
+                    if (!lastPayCloseReason) {
+                        lastPayCloseReason = PS.result === 'busy'
+                            ? `✈️ 系统繁忙(${PS.rawCode || 555})，关闭弹窗`
+                            : `✈️ ${TABS_MAP[tab]}·${PKGS_MAP[pkg]} 空态无金额，关闭无效支付页`;
                     }
                     closeModal(rlw);
                     const curName = `${TABS_MAP[tab]}·${PKGS_MAP[pkg]}`;
@@ -1417,7 +1447,8 @@
                     state = 'SCANNING';
                     const reason = PS.result === 'busy'
                         ? `✈️ 系统繁忙(${PS.rawCode || 555})，关闭弹窗`
-                        : `📉 ${curName} 售罄`;
+                        : lastPayCloseReason || `📉 ${curName} 售罄`;
+                    resetPayDialogDecision();
                     lastCloseReason = reason;
                     setBar(`${reason}，${isLoop ? '🔄 轮询一圈，从头重试...' : '试下一个...'}`, '#d46b08');
                     return;
@@ -1448,10 +1479,11 @@
                         setBar('⚠️ 检测到异常支付弹窗，请手动确认是否需要扫码！', '#d46b08');
                         return;
                     }
-                    const reason = PS.result === 'busy'
+                    const reason = lastPayCloseReason || (PS.result === 'busy'
                         ? `✈️ 系统繁忙(${PS.rawCode || 555})，关闭弹窗`
-                        : `📉 ${TABS_MAP[taskTarget.tab]}·${PKGS_MAP[taskTarget.pkg]} 售罄`;
+                        : `⚠️ ${TABS_MAP[taskTarget.tab]}·${PKGS_MAP[taskTarget.pkg]} 无效支付页`);
                     closePayDialog();
+                    resetPayDialogDecision();
                     lastCloseReason = reason;
                     const nextIdx = qIdx + 1;
                     const isLoop = nextIdx >= scanQueue.length;
@@ -1466,7 +1498,7 @@
                     return;
                 }
                 const prices = readDialogPrices();
-                if (everSucceeded && PS.bizId || prices?.any) {
+                if (prices?.any) {
                     state = 'DONE';
                     if (everSucceeded && PS.bizId) showPayAlarm();
                     setBar('💳 <b>支付弹窗已出现！请立即扫码支付！</b> 脚本已停止。', '#16a34a');
