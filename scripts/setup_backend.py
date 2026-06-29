@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -25,6 +26,57 @@ def venv_python(venv: Path) -> Path:
 def run(cmd: list[str], *, cwd: Path = ROOT) -> None:
     print("+ " + " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=str(cwd), check=True)
+
+
+def stop_processes_using_path(path: Path) -> None:
+    if os.name != "nt" or not path.exists():
+        return
+
+    script = r"""
+$resolved = (Resolve-Path -LiteralPath $env:GLM_BACKEND_VENV_TO_STOP).Path.TrimEnd('\')
+$resolvedPrefix = $resolved + '\'
+$currentPid = [int]$env:GLM_BACKEND_SETUP_PID
+$deadline = (Get-Date).AddSeconds(10)
+do {
+    $matches = @(
+        Get-CimInstance Win32_Process |
+            Where-Object {
+                @($currentPid, $PID) -notcontains $_.ProcessId -and
+                $_.ExecutablePath -and
+                $_.ExecutablePath.StartsWith($resolvedPrefix, [StringComparison]::OrdinalIgnoreCase)
+            }
+    )
+    foreach ($process in $matches) {
+        Write-Host ("Stopping process using backend environment: {0} {1}" -f $process.ProcessId, $process.Name)
+        Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    if ($matches.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 500
+} while ((Get-Date) -lt $deadline)
+"""
+    powershell = shutil.which("powershell")
+    if not powershell:
+        return
+    env = os.environ.copy()
+    env["GLM_BACKEND_VENV_TO_STOP"] = str(path)
+    env["GLM_BACKEND_SETUP_PID"] = str(os.getpid())
+    subprocess.run(
+        [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        check=False,
+        env=env,
+    )
+
+
+def remove_tree(path: Path) -> None:
+    for attempt in range(8):
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if attempt == 7:
+                raise
+            stop_processes_using_path(path)
+            time.sleep(1 + attempt)
 
 
 def has_nvidia_gpu() -> bool:
@@ -48,10 +100,13 @@ def has_nvidia_gpu() -> bool:
 def create_venv(venv: Path, recreate: bool) -> Path:
     if recreate and venv.exists():
         print(f"Removing existing environment: {venv}", flush=True)
-        shutil.rmtree(venv)
+        stop_processes_using_path(venv)
+        remove_tree(venv)
     if not venv.exists():
         run([sys.executable, "-m", "venv", str(venv)])
-    return venv_python(venv)
+    py = venv_python(venv)
+    run([str(py), "-m", "ensurepip", "--upgrade"])
+    return py
 
 
 def install_requirements(py: Path, req: Path, extra_pip_args: list[str]) -> None:

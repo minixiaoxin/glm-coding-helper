@@ -82,12 +82,41 @@ function Test-PythonImports {
         [string]$Code
     )
     if (-not $PythonPath -or -not (Test-Path $PythonPath)) { return $false }
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
         & $PythonPath -c $Code *> $null
         return $LASTEXITCODE -eq 0
     } catch {
         return $false
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
     }
+}
+
+function Test-BackendEnvironment {
+    param(
+        [string]$PythonPath
+    )
+    if (-not $PythonPath -or -not (Test-Path $PythonPath)) { return $false }
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $PythonPath (Join-Path $Root "scripts\check_backend_env.py") *> $null
+        return $LASTEXITCODE -eq 0
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+}
+
+function Protect-LogArgument {
+    param([string]$Value)
+    if (-not $Value) { return $Value }
+    $redacted = $Value -replace '(?i)(https?://)[^/\s;:@]+(:[^/\s;@]*)?@', '$1***@'
+    $redacted = $redacted -replace '(?i)([?&;](?:token|password|passwd|pwd|apikey|api_key|access_token|secret)=)[^;&\s]+', '$1***'
+    return $redacted
 }
 
 function Test-ForeignVenv {
@@ -135,9 +164,11 @@ function Invoke-Bootstrap {
         [switch]$ForceRecreate
     )
     $argsList = @("-Target", $BootstrapTarget)
-    if ($ForceRecreate -or ($PythonPath -and (Test-Path $PythonPath))) {
-        Write-Host "Existing backend environment failed portability/import checks. Recreating it..."
+    if ($ForceRecreate) {
+        Write-Host "Existing backend environment failed portability checks. Recreating it..."
         $argsList += "-Recreate"
+    } elseif ($PythonPath -and (Test-Path $PythonPath)) {
+        Write-Host "Existing backend environment failed import checks. Repairing it in place..."
     }
     # 用分号把所有 pip 参数拼成单个字符串传递，避免 "-i" 等 dash 开头的值
     # 被 PowerShell 当成下一个参数名（"Missing an argument for parameter 'PipArg'"）
@@ -150,12 +181,20 @@ function Invoke-Bootstrap {
     $logDir = Split-Path -Parent $logPath
     if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
     Write-Host "详细安装日志: $logPath"
+    $safeArgsList = foreach ($arg in $argsList) { Protect-LogArgument $arg }
+    Set-Content -Path $logPath -Value "[one_click_start] bootstrap target: $BootstrapTarget" -Encoding UTF8
+    Add-Content -Path $logPath -Value "[one_click_start] bootstrap args: $($safeArgsList -join ' ')" -Encoding UTF8
     # 用外部 powershell 进程跑 bootstrap（参数 splatting 在外部进程下可靠，
     # 进程内 & script.ps1 @args 会把 "-Target" 当值而非参数名）。
-    # 不用 | Tee 管道（会缓冲，用户看不到 pip 进度）；子进程 stdout 直接继承当前控制台。
-    # 日志由 bootstrap 内部写（setup_backend.py 的 print 都带 flush=True）。
-    & powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\bootstrap_windows.ps1" @argsList
-    $code = $LASTEXITCODE
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\bootstrap_windows.ps1" @argsList 2>&1 |
+            Tee-Object -FilePath $logPath -Append
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
     # 把退出码写进日志尾部，便于诊断
     try { Add-Content -Path $logPath -Value "[one_click_start] bootstrap exit code: $code" -Encoding UTF8 } catch {}
     return $code
@@ -173,7 +212,6 @@ $CpuPython = Join-Path $Root ".venv_paddle\Scripts\python.exe"
 $GpuPython = Join-Path $Root ".venv_paddle_gpu\Scripts\python.exe"
 $CpuVenv = Join-Path $Root ".venv_paddle"
 $GpuVenv = Join-Path $Root ".venv_paddle_gpu"
-$ImportCode = "import ultralytics, paddleocr, paddlex, cv2, PIL, numpy"
 
 $SelectedPython = if ($InstallTarget -eq "gpu") { $GpuPython } else { $CpuPython }
 $SelectedVenv = if ($InstallTarget -eq "gpu") { $GpuVenv } else { $CpuVenv }
@@ -181,7 +219,7 @@ $NeedsRecreate = Test-ForeignVenv $SelectedVenv
 if ($NeedsRecreate) {
     Write-Host "[WARN] Existing backend environment was created on another machine or in another folder. It will be rebuilt locally." -ForegroundColor Yellow
 }
-$Ready = (-not $NeedsRecreate) -and (Test-PythonImports $SelectedPython $ImportCode)
+$Ready = (-not $NeedsRecreate) -and (Test-BackendEnvironment $SelectedPython)
 
 if (-not $Ready) {
     Write-Host "Backend environment is missing or incomplete (PIL/cv2/numpy etc). Installing $InstallTarget environment..."
@@ -192,14 +230,14 @@ if (-not $Ready) {
     }
     $bootstrapExit = Invoke-Bootstrap -BootstrapTarget $InstallTarget -PythonPath $SelectedPython -ForceRecreate:$NeedsRecreate
     $SelectedPython = if ($InstallTarget -eq "gpu") { $GpuPython } else { $CpuPython }
-    $Ready = Test-PythonImports $SelectedPython $ImportCode
+    $Ready = Test-BackendEnvironment $SelectedPython
 
     if (($bootstrapExit -ne 0 -or -not $Ready) -and $Target -eq "auto" -and $InstallTarget -eq "gpu") {
         Write-Host "[WARN] GPU bootstrap failed or remained incomplete. Falling back to CPU environment..." -ForegroundColor Yellow
         $InstallTarget = "cpu"
         $SelectedPython = $CpuPython
         $bootstrapExit = Invoke-Bootstrap -BootstrapTarget "cpu" -PythonPath $SelectedPython
-        $Ready = Test-PythonImports $SelectedPython $ImportCode
+        $Ready = Test-BackendEnvironment $SelectedPython
     }
 
     if (-not $Ready) {
@@ -215,7 +253,7 @@ if (-not $Ready) {
     }
 }
 
-if ($Target -eq "auto" -and $InstallTarget -eq "gpu" -and -not (Test-PythonImports $CpuPython $ImportCode)) {
+if ($Target -eq "auto" -and $InstallTarget -eq "gpu" -and -not (Test-BackendEnvironment $CpuPython)) {
     Write-Host "CPU fallback environment is missing. Installing CPU environment for auto fallback..."
     $fallbackExit = Invoke-Bootstrap -BootstrapTarget "cpu" -PythonPath $CpuPython
     if ($fallbackExit -ne 0) {

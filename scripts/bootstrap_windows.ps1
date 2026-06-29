@@ -105,3 +105,4 @@ foreach ($arg in $PipArgArray) {
 }
 
 & $pythonExe @argsList
+exit $LASTEXITCODE

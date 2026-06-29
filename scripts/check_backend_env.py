@@ -52,12 +52,13 @@ def check_backend_env(check_tk: bool = False) -> None:
     import cv2  # noqa: F401
     import fastapi  # noqa: F401
     import numpy  # noqa: F401
+    import torch  # noqa: F401
+    import ultralytics  # noqa: F401
     import paddle  # noqa: F401
     import paddleocr  # noqa: F401
     import paddlex  # noqa: F401
     import PIL  # noqa: F401
     import psutil  # noqa: F401
-    import ultralytics  # noqa: F401
     import uvicorn  # noqa: F401
 
     for package_name, minimum in MIN_VERSIONS.items():
